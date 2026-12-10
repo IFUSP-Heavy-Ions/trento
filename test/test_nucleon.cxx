@@ -5,6 +5,8 @@
 #include "../src/nucleon.h"
 
 #include <cmath>
+#include <utility>
+#include <vector>
 
 #include "catch.hpp"
 #include "util.h"
@@ -76,6 +78,55 @@ TEST_CASE( "nucleon" ) {
 
   auto mean = total/n;
   CHECK( mean == Approx(1.).epsilon(.003) );
+
+  // quantile weights (--fluctuation-quantile): unit mean, variance 1/k, and
+  // the same quantile for the same position of the random stream whatever k
+  {
+    auto weights = [&](double k) {
+      auto vm = make_var_map({
+          {"ncoll", false},
+          {"fluctuation",   k},
+          {"fluctuation-quantile", true},
+          {"cross-section", xsec},
+          {"nucleon-width", width},
+          {"constit-width", width},
+          {"constit-number", 1},
+      });
+      NucleonCommon ncq{vm};
+      random::engine2.seed(12345);
+      std::vector<double> w(200000);
+      for (auto& x : w) {
+        proton.sample_nucleons(0.);
+        nucleon = *proton.begin();
+        while (!ncq.participate(nucleon, nucleon)) {}
+        x = ncq.thickness(nucleon, 0., 0.) * (2*M_PI*wsq);
+      }
+      return w;
+    };
+
+    auto k1 = fluct;
+    auto k2 = 2.5*fluct;
+    auto w1 = weights(k1);
+    auto w2 = weights(k2);
+
+    auto moments = [](const std::vector<double>& w) {
+      auto m = 0., v = 0.;
+      for (auto x : w) m += x;
+      m /= w.size();
+      for (auto x : w) v += (x - m)*(x - m);
+      return std::make_pair(m, v/w.size());
+    };
+    CHECK( moments(w1).first == Approx(1.).epsilon(.01) );
+    CHECK( moments(w1).second == Approx(1./k1).epsilon(.03) );
+    CHECK( moments(w2).first == Approx(1.).epsilon(.01) );
+    CHECK( moments(w2).second == Approx(1./k2).epsilon(.03) );
+
+    // same order of the weights: w2 is an increasing function of w1
+    auto ordered = true;
+    for (std::size_t i = 1; i < w1.size(); ++i)
+      ordered = ordered && ((w1[i] < w1[i-1]) == (w2[i] < w2[i-1]));
+    CHECK( ordered );
+  }
 
   // must use a Nucleus to set Nucleon position
   // Proton conveniently sets a deterministic position

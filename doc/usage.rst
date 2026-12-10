@@ -180,6 +180,14 @@ These options control the physical behavior of the model.
    For small *k*, the distribution has a long tail, leading to large fluctuations.
    For large *k*, the distribution becomes a narrow Gaussian, and eventually a delta function for very large values.
 
+``--fluctuation-quantile``
+   Draw each weight as the quantile, at one uniform random number, of the gamma distribution above, instead of with the standard library's rejection sampler.
+   The distribution of the weights is the same.
+   The difference is in the random stream: the rejection sampler consumes a number of random numbers that depends on *k*, so two runs with the same seed and different *k* give a nucleon unrelated weights.
+   With this option every nucleon keeps its quantile when *k* changes, and its weight is a smooth function of *k* (common random numbers across parameter sets).
+   Runs with and without the option use different random streams, so their events differ.
+   In a configuration file: ``fluctuation-quantile = true``.
+
 ``-w, --nucleon-width FLOAT``
    Gaussian nucleon width in fm:
 

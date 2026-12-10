@@ -6,9 +6,12 @@
 #define NUCLEON_H
 
 #include <array>
+#include <limits>
+#include <random>
 #include <vector>
 
 #include <boost/math/constants/constants.hpp>
+#include <boost/math/special_functions/gamma.hpp>
 
 #include "fast_exp.h"
 #include "fwd_decl.h"
@@ -142,6 +145,11 @@ class NucleonCommon {
 
   /// Tracks binary collisions if true
   const bool calc_ncoll_;
+
+  /// Shape parameter k of the weights, and whether they are drawn as
+  /// quantiles (--fluctuation-quantile) instead of by rejection.
+  const double fluctuation_shape_;
+  const bool fluctuation_quantile_;
 
   /// Gamma random variables used to weight each nucleon (or constituent)
   /// contribution. Controlled by the fluctuation parameter.
@@ -304,7 +312,17 @@ inline void NucleonCommon::sample_constituent_positions(NucleonData& nucleon) co
 
     constituent.x = xloc;
     constituent.y = yloc;
-    constituent.fluctuation = participant_fluctuation_dist_(random::engine2);
+    if (fluctuation_quantile_) {
+      // One uniform number per constituent, whatever the shape parameter:
+      // the weight is its quantile of the unit-mean gamma distribution.
+      auto u = std::generate_canonical
+        <double, std::numeric_limits<double>::digits>(random::engine2);
+      constituent.fluctuation = (u > 0.)
+        ? boost::math::gamma_p_inv(fluctuation_shape_, u)/fluctuation_shape_
+        : 0.;
+    } else {
+      constituent.fluctuation = participant_fluctuation_dist_(random::engine2);
+    }
 
     xcom += xloc;
     ycom += yloc;

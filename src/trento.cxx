@@ -144,7 +144,13 @@ int main(int argc, char* argv[]) {
      "event-id mode: event n of this run is the event with global id "
      "(first-event-id + n).  It is seeded with id + 1 and reads configuration "
      "n of each manual nucleus file, so it is identical to a one-event run "
-     "with --random-seed=(id + 1) on that configuration");
+     "with --random-seed=(id + 1) on that configuration")
+    ("fluctuation-quantile",
+     po::bool_switch(),
+     "draw each nucleon's gamma weight as the quantile of one uniform number "
+     "instead of by rejection, so that an event keeps every nucleon's "
+     "quantile when the fluctuation parameter changes (common random numbers "
+     "across parameter sets); a different random stream from the default");
 
   OptDesc grid_opts{"grid options"};
   grid_opts.add_options()
