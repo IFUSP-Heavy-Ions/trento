@@ -7,9 +7,11 @@
 #include "catch.hpp"
 #include "util.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <map>
+#include <numeric>
 #include <random>
 #include <unordered_set>
 
@@ -97,6 +99,36 @@ std::vector<random::Engine::result_type> prefix(random::Engine engine,
   return values;
 }
 
+#ifdef TRENTO_HDF5
+
+// N random configurations of A nucleons in a ball of radius 3 fm.
+std::vector<float> random_configurations(std::mt19937_64& engine,
+                                         std::size_t N, std::size_t A) {
+  std::uniform_real_distribution<float> coordinate{-3.f, 3.f};
+  std::vector<float> positions;
+  while (positions.size() < N*A*3) {
+    const auto x = coordinate(engine);
+    const auto y = coordinate(engine);
+    const auto z = coordinate(engine);
+    if (x*x + y*y + z*z < 9.f)
+      positions.insert(positions.end(), {x, y, z});
+  }
+  return positions;
+}
+
+// Write n configurations of A nucleons to a manual-nucleus file.
+std::string write_configurations(const fs::path& path, const float* data,
+                                 std::size_t n, std::size_t A) {
+  auto dataspace = hdf5::make_dataspace(std::array<hsize_t, 3>{n, A, 3});
+  const auto& datatype = hdf5::type<float>();
+  H5::H5File file{path.string(), H5F_ACC_EXCL};
+  auto dataset = file.createDataSet("configurations", datatype, dataspace);
+  dataset.write(data, datatype);
+  return path.string();
+}
+
+#endif  // TRENTO_HDF5
+
 }  // unnamed namespace
 
 TEST_CASE( "collider" ) {
@@ -106,7 +138,7 @@ TEST_CASE( "collider" ) {
     {"number-events", N},
     {"quiet", false},
     {"ncoll", false},
-    {"random-seed", static_cast<int64_t>(-1)},
+    {"random-seed", static_cast<int64_t>(3)},
     {"projectile", std::vector<std::string>{"Pb", "Pb"}},
     {"b-min", 0.},
     {"b-max", -1.},
@@ -148,22 +180,27 @@ TEST_CASE( "collider" ) {
     }
   }
 
-  // event numbers should be an integer sequence from zero
-  std::vector<int> sequence(N);
-  std::iota(sequence.begin(), sequence.end(), 0);
-  CHECK( nevent == sequence );
+  // Each proposal draws b once, and stdout omits proposals without
+  // participants (the HDF5 output keeps them), so the event numbers are an
+  // increasing subset of 0, ..., N-1.
+  REQUIRE( !nevent.empty() );
+  CHECK( std::is_sorted(nevent.cbegin(), nevent.cend()) );
+  CHECK( std::adjacent_find(nevent.cbegin(), nevent.cend()) == nevent.cend() );
+  CHECK( nevent.front() >= 0 );
+  CHECK( nevent.back() < N );
 
   // verify impact parameters are within min-bias range
   auto impact_max = 2*Nucleus::create("Pb")->radius() + 6*.5;
-  CHECK( impact >= std::vector<double>(N, 0.) );
-  CHECK( impact <= std::vector<double>(N, impact_max) );
+  CHECK( std::all_of(impact.cbegin(), impact.cend(),
+    [impact_max](double b) { return b >= 0. && b <= impact_max; }) );
 
   // verify all events have at least 2 participants and at most 416 for PbPb
-  CHECK( npart >= std::vector<int>(N, 2) );
-  CHECK( npart <= std::vector<int>(N, 416) );
+  CHECK( std::all_of(npart.cbegin(), npart.cend(),
+    [](int n) { return n >= 2 && n <= 416; }) );
 
   // nonzero multiplicity
-  CHECK( mult >= std::vector<double>(N, 0.) );
+  CHECK( std::all_of(mult.cbegin(), mult.cend(),
+    [](double m) { return m > 0.; }) );
 }
 
 TEST_CASE( "fixed impact parameter" ) {
@@ -263,10 +300,10 @@ TEST_CASE( "binary collisions" ) {
     {"number-events", N},
     {"quiet", false},
     {"ncoll", true},
-    {"random-seed", static_cast<int64_t>(-1)},
+    {"random-seed", static_cast<int64_t>(1)},
     {"projectile", std::vector<std::string>{"p", "p"}},
     {"b-min", 0.},
-    {"b-max", -1.},
+    {"b-max", .5},
     {"normalization", 1.},
     {"reduced-thickness", 0.},
     {"grid-max", 3.},
@@ -305,9 +342,12 @@ TEST_CASE( "binary collisions" ) {
     }
   }
 
-  // verify two participants and one binary collision
-  CHECK( npart == std::vector<int>(N, 2) );
-  CHECK( ncoll == std::vector<int>(N, 1) );
+  // Each proposal draws b once and stdout omits proposals without
+  // participants; with b <= 0.5 fm most p-p proposals collide.  Every printed
+  // event has two participants and one binary collision.
+  REQUIRE( !npart.empty() );
+  CHECK( npart == std::vector<int>(npart.size(), 2) );
+  CHECK( ncoll == std::vector<int>(ncoll.size(), 1) );
 
 }
 
@@ -383,36 +423,17 @@ TEST_CASE( "event-id mode matches single-event runs" ) {
   constexpr std::size_t N = 4, A = 30;
   constexpr int64_t first = 1000, key = 7;
 
-  // Two files of N random configurations in a ball of radius 3 fm, and one
-  // file per configuration.
-  std::mt19937_64 configuration_engine{2026};
-  std::uniform_real_distribution<float> coordinate{-3.f, 3.f};
-  auto configurations = [&]() {
-    std::vector<float> positions;
-    while (positions.size() < N*A*3) {
-      const auto x = coordinate(configuration_engine);
-      const auto y = coordinate(configuration_engine);
-      const auto z = coordinate(configuration_engine);
-      if (x*x + y*y + z*z < 9.f)
-        positions.insert(positions.end(), {x, y, z});
-    }
-    return positions;
-  };
-
+  // Two files of N random configurations, and one file per configuration.
   temporary_path directory;
   fs::create_directory(directory.path);
   auto write = [&directory](const std::string& name, const float* data,
                             std::size_t n) {
-    const auto path = directory.path / name;
-    auto dataspace = hdf5::make_dataspace(std::array<hsize_t, 3>{n, A, 3});
-    const auto& datatype = hdf5::type<float>();
-    H5::H5File file{path.string(), H5F_ACC_EXCL};
-    auto dataset = file.createDataSet("configurations", datatype, dataspace);
-    dataset.write(data, datatype);
-    return path.string();
+    return write_configurations(directory.path / name, data, n, A);
   };
 
-  const auto positions_a = configurations(), positions_b = configurations();
+  std::mt19937_64 configuration_engine{2026};
+  const auto positions_a = random_configurations(configuration_engine, N, A);
+  const auto positions_b = random_configurations(configuration_engine, N, A);
   const auto batch_a = write("a.h5", positions_a.data(), N);
   const auto batch_b = write("b.h5", positions_b.data(), N);
   std::vector<std::string> single_a, single_b;
@@ -448,6 +469,56 @@ TEST_CASE( "event-id mode matches single-event runs" ) {
     REQUIRE( batch.count(event.first) == 1 );
     CHECK( batch.at(event.first) != event.second );
   }
+}
+
+TEST_CASE( "rejected proposals are kept in the HDF5 output" ) {
+  // Event-id mode with a wide impact-parameter range: many proposals have no
+  // participants.  Stdout omits them; the HDF5 output keeps every proposal,
+  // with npart = 0 and no ncoll attribute (it is written only when nonzero).
+  constexpr std::size_t N = 20, A = 30;
+  constexpr int64_t first = 300;
+
+  temporary_path directory;
+  fs::create_directory(directory.path);
+  std::mt19937_64 configuration_engine{7};
+  const auto positions_a = random_configurations(configuration_engine, N, A);
+  const auto positions_b = random_configurations(configuration_engine, N, A);
+  const auto file_a = write_configurations(
+    directory.path / "a.h5", positions_a.data(), N, A);
+  const auto file_b = write_configurations(
+    directory.path / "b.h5", positions_b.data(), N, A);
+  const auto output = directory.path / "events.hdf5";
+
+  auto options = seeding_options({file_a, file_b}, N, -1, first, 0);
+  options["b-max"] = 12.;
+  options["output"] = output;
+  const auto printed = lines_by_event(run(options));
+
+  H5::H5File file{output.string(), H5F_ACC_RDONLY};
+  REQUIRE( file.getNumObjs() == N );
+
+  std::size_t rejected = 0;
+  for (std::size_t n = 0; n < N; ++n) {
+    const auto id = first + static_cast<int64_t>(n);
+    auto dataset = file.openDataSet("event_" + std::to_string(id));
+    int npart;
+    double b;
+    dataset.openAttribute("npart").read(H5::PredType::NATIVE_INT, &npart);
+    dataset.openAttribute("b").read(H5::PredType::NATIVE_DOUBLE, &b);
+    CHECK( b >= 0. );
+    CHECK( b <= 12. );
+    CHECK( dataset.attrExists("ncoll") == (npart > 0) );
+    CHECK( (printed.count(id) == 1) == (npart > 0) );
+    if (npart == 0) {
+      ++rejected;
+    } else {
+      double printed_b;
+      std::istringstream{printed.at(id)} >> printed_b;
+      CHECK( printed_b == Approx(b).epsilon(1e-9) );
+    }
+  }
+  CHECK( rejected > 0 );
+  CHECK( rejected < N );
 }
 
 #endif  // TRENTO_HDF5
