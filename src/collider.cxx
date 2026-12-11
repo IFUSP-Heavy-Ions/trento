@@ -5,6 +5,7 @@
 #include "collider.h"
 
 #include <cmath>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,20 @@ double determine_asym(const Nucleus& A, const Nucleus& B) {
   return asymmetry_of(A.radius(), B.radius());
 }
 
+// Read the campaign key.  It selects the streams of explicit seeds, so it is
+// an error to give one when the engines are seeded from the hardware device.
+std::uint64_t determine_campaign_key(const VarMap& var_map) {
+  const auto key = var_map["campaign-key"].as<int64_t>();
+  if (key < 0)
+    throw std::invalid_argument{"campaign-key must be non-negative"};
+  if (key > 0 && var_map["random-seed"].as<int64_t>() <= 0 &&
+      var_map["first-event-id"].as<int64_t>() < 0)
+    throw std::invalid_argument{
+      "campaign-key needs an explicit seed: give --random-seed or "
+      "--first-event-id"};
+  return static_cast<std::uint64_t>(key);
+}
+
 }  // unnamed namespace
 
 // Lots of members to initialize...
@@ -66,6 +81,7 @@ Collider::Collider(const VarMap& var_map)
       nucleon_common_(var_map),
       nevents_(var_map["number-events"].as<int>()),
       first_event_id_(var_map["first-event-id"].as<int64_t>()),
+      campaign_key_(determine_campaign_key(var_map)),
       calc_ncoll_(var_map["ncoll"].as<bool>()),
       bmin_(var_map["b-min"].as<double>()),
       bmax_(determine_bmax(var_map, *nucleusA_, *nucleusB_, nucleon_common_)),
@@ -74,11 +90,10 @@ Collider::Collider(const VarMap& var_map)
       output_(var_map) {
   // Constructor body begins here.
   // Set random seed if requested.
+  // Both engines get their own stream (seeding scheme seed_seq_v1).
   auto seed = var_map["random-seed"].as<int64_t>();
-  if (seed > 0){
-    random::engine.seed(static_cast<random::Engine::result_type>(seed));
-    random::engine2.seed(static_cast<random::Engine2::result_type>(seed));
-  }
+  if (seed > 0)
+    random::seed_engines(static_cast<std::uint64_t>(seed), campaign_key_);
 }
 
 // See header for explanation.
@@ -90,13 +105,13 @@ void Collider::run_events() {
     int num = n;
     if (first_event_id_ >= 0) {
       // Event-id mode.  Make this event exactly the one a separate run with
-      // --random-seed=(id + 1) would produce: reseed both engines, drop any
-      // value a distribution cached from the previous event, and read the
-      // n-th configuration of each nucleus file instead of a random one.
+      // --random-seed=(id + 1) and the same campaign key would produce:
+      // reseed both engines, drop any value a distribution cached from the
+      // previous event, and read the n-th configuration of each nucleus file
+      // instead of a random one.
       const auto id = first_event_id_ + n;
       const auto seed = id + 1;
-      random::engine.seed(static_cast<random::Engine::result_type>(seed));
-      random::engine2.seed(static_cast<random::Engine2::result_type>(seed));
+      random::seed_engines(static_cast<std::uint64_t>(seed), campaign_key_);
       nucleon_common_.reset_distributions();
       nucleusA_->set_config_index(static_cast<std::size_t>(n));
       nucleusB_->set_config_index(static_cast<std::size_t>(n));

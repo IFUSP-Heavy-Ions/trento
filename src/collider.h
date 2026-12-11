@@ -61,6 +61,9 @@ class Collider {
   /// Global id of the first event, or negative when event-id mode is off.
   const int64_t first_event_id_;
 
+  /// Campaign key of the explicit-seed streams (see random::seed_engines).
+  const std::uint64_t campaign_key_;
+
   /// Calculate binary collisions if true
   const bool calc_ncoll_;
 

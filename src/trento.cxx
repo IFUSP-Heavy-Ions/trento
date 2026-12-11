@@ -13,6 +13,7 @@
 
 #include "collider.h"
 #include "fwd_decl.h"
+#include "random.h"
 
 // CMake sets this definition.
 // Fall back to a sane default.
@@ -25,7 +26,8 @@ namespace trento {
 namespace {
 
 void print_version() {
-  std::cout << "trento " << TRENTO_VERSION_STRING << '\n';
+  std::cout << "trento " << TRENTO_VERSION_STRING << '\n'
+            << "seeding " << random::seed_scheme_name << '\n';
 }
 
 void print_bibtex() {
@@ -138,13 +140,20 @@ int main(int argc, char* argv[]) {
      "maximum impact parameter [fm]")
     ("random-seed",
      po::value<int64_t>()->value_name("INT")->default_value(-1, "auto"),
-     "random seed")
+     "random seed; seeds the geometry and weight engines with separate "
+     "streams (seeding scheme seed_seq_v1)")
     ("first-event-id",
      po::value<int64_t>()->value_name("INT")->default_value(-1, "off"),
      "event-id mode: event n of this run is the event with global id "
-     "(first-event-id + n).  It is seeded with id + 1 and reads configuration "
-     "n of each manual nucleus file, so it is identical to a one-event run "
-     "with --random-seed=(id + 1) on that configuration")
+     "(first-event-id + n).  It is seeded as --random-seed=(id + 1) and reads "
+     "configuration n of each manual nucleus file, so it is identical to a "
+     "one-event run with --random-seed=(id + 1) and the same campaign key on "
+     "that configuration")
+    ("campaign-key",
+     po::value<int64_t>()->value_name("INT")->default_value(0, "0"),
+     "campaign key of explicit seeds: runs with different keys draw "
+     "unrelated random streams at the same --random-seed or event id.  "
+     "Needs --random-seed or --first-event-id")
     ("fluctuation-quantile",
      po::bool_switch(),
      "draw each nucleon's gamma weight as the quantile of one uniform number "

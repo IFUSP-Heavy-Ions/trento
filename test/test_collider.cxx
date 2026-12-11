@@ -7,11 +7,97 @@
 #include "catch.hpp"
 #include "util.h"
 
+#include <cstdint>
 #include <iostream>
+#include <map>
+#include <random>
+#include <unordered_set>
 
+#include "../src/hdf5_utils.h"
 #include "../src/nucleus.h"
+#include "../src/random.h"
 
 using namespace trento;
+
+namespace {
+
+using Options = std::map<std::string, boost::any>;
+
+// Options of the seeding tests: one constituent and quantile weights, as in a
+// common-random-number campaign.
+Options seeding_options(std::vector<std::string> projectiles, int nevents,
+                        int64_t seed, int64_t first_event_id,
+                        int64_t campaign_key) {
+  return {
+    {"number-events", nevents},
+    {"quiet", false},
+    {"ncoll", true},
+    {"random-seed", seed},
+    {"first-event-id", first_event_id},
+    {"campaign-key", campaign_key},
+    {"fluctuation-quantile", true},
+    {"projectile", std::move(projectiles)},
+    {"b-min", 0.},
+    {"b-max", 3.},
+    {"normalization", 1.},
+    {"reduced-thickness", 0.},
+    {"grid-max", 6.},
+    {"grid-step", 0.2},
+    {"fluctuation", 1.},
+    {"cross-section", 7.},
+    {"nucleon-width", 0.5},
+    {"constit-width", 0.5},
+    {"constit-number", 1},
+    {"nucleon-min-dist", 0.},
+  };
+}
+
+// Standard output of a run.
+std::string run(Options options) {
+  Collider collider{make_var_map(std::move(options))};
+  capture_stdout capture;
+  collider.run_events();
+  return capture.stream.str();
+}
+
+// Output lines by event number, without the number and its padding.
+std::map<int64_t, std::string> lines_by_event(const std::string& output,
+                                              int64_t offset = 0) {
+  std::map<int64_t, std::string> lines;
+  std::istringstream stream{output};
+  std::string line;
+  while (std::getline(stream, line)) {
+    std::istringstream fields{line};
+    int64_t number;
+    fields >> number >> std::ws;
+    std::string rest;
+    std::getline(fields, rest);
+    lines[number + offset] = rest;
+  }
+  return lines;
+}
+
+// Number of values an engine produced since it was in state `before`.
+std::size_t draws_since(random::Engine before, const random::Engine& after,
+                        std::size_t limit) {
+  for (std::size_t n = 0; n < limit; ++n) {
+    if (before == after)
+      return n;
+    before();
+  }
+  FAIL( "the engine produced more than " << limit << " values" );
+  return limit;
+}
+
+std::vector<random::Engine::result_type> prefix(random::Engine engine,
+                                                std::size_t n) {
+  std::vector<random::Engine::result_type> values(n);
+  for (auto& value : values)
+    value = engine();
+  return values;
+}
+
+}  // unnamed namespace
 
 TEST_CASE( "collider" ) {
   constexpr auto N = 5;
@@ -34,6 +120,9 @@ TEST_CASE( "collider" ) {
     {"constit-width", 0.5},
     {"constit-number", 1},
     {"nucleon-min-dist", 0.},
+    {"fluctuation-quantile", false},
+    {"first-event-id", static_cast<int64_t>(-1)},
+    {"campaign-key", static_cast<int64_t>(0)},
   });
 
   std::vector<int> nevent, npart;
@@ -99,6 +188,9 @@ TEST_CASE( "fixed impact parameter" ) {
     {"constit-width", 0.5},
     {"constit-number", 1},
     {"nucleon-min-dist", 0.2},
+    {"fluctuation-quantile", false},
+    {"first-event-id", static_cast<int64_t>(-1)},
+    {"campaign-key", static_cast<int64_t>(0)},
   });
 
   std::vector<double> impact;
@@ -148,6 +240,9 @@ const auto seed = static_cast<int64_t>(std::random_device{}());
         {"constit-width", 0.5},
         {"constit-number", 1},
         {"nucleon-min-dist", 0.4},
+        {"fluctuation-quantile", false},
+        {"first-event-id", static_cast<int64_t>(-1)},
+        {"campaign-key", static_cast<int64_t>(0)},
       })};
 
       capture_stdout capture;
@@ -182,6 +277,9 @@ TEST_CASE( "binary collisions" ) {
     {"constit-width", 0.5},
     {"constit-number", 1},
     {"nucleon-min-dist", 0.},
+    {"fluctuation-quantile", false},
+    {"first-event-id", static_cast<int64_t>(-1)},
+    {"campaign-key", static_cast<int64_t>(0)},
   });
 
   std::vector<int> nevent, npart, ncoll;
@@ -212,3 +310,144 @@ TEST_CASE( "binary collisions" ) {
   CHECK( ncoll == std::vector<int>(N, 1) );
 
 }
+
+TEST_CASE( "event streams share no values" ) {
+  // Run Pb-Pb events and count the values each engine produced.  The weight
+  // engine draws one uniform per nucleon; none of them may be a geometry
+  // value of the same event.
+  Collider collider{make_var_map(
+    seeding_options({"Pb", "Pb"}, 1, -1, -1, 0))};
+
+  auto run_one = [&collider]() {
+    const auto geometry = random::engine;
+    const auto weights = random::engine2;
+    {
+      capture_stdout capture;
+      collider.run_events();
+    }
+    const auto n_geometry = draws_since(geometry, random::engine, 100000);
+    const auto n_weights = draws_since(weights, random::engine2, 100000);
+    return std::make_tuple(prefix(geometry, n_geometry),
+                           prefix(weights, n_weights));
+  };
+
+  for (std::uint64_t seed : {1u, 2u, 1000u}) {
+    random::seed_engines(seed, 0);
+    std::vector<random::Engine::result_type> geometry, weights;
+    std::tie(geometry, weights) = run_one();
+
+    CHECK( weights.size() == 416 );
+    CHECK( geometry.size() > 208*208 );  // one pair decision per pair
+
+    const std::unordered_set<random::Engine::result_type> used(
+      weights.begin(), weights.end());
+    std::size_t shared = 0;
+    for (auto value : geometry)
+      shared += used.count(value);
+    CHECK( shared == 0 );
+  }
+
+  // The unpatched seeding, for comparison: the 416 weights are geometry
+  // values #0 to #415 of the same event.
+  random::engine.seed(1);
+  random::engine2.seed(1);
+  std::vector<random::Engine::result_type> geometry, weights;
+  std::tie(geometry, weights) = run_one();
+  REQUIRE( weights.size() == 416 );
+  REQUIRE( geometry.size() > 416 );
+  CHECK( weights == std::vector<random::Engine::result_type>(
+           geometry.begin(), geometry.begin() + 416) );
+}
+
+TEST_CASE( "campaign key needs an explicit seed" ) {
+  auto make = [](int64_t seed, int64_t first_event_id, int64_t key) {
+    Collider collider{make_var_map(
+      seeding_options({"p", "p"}, 1, seed, first_event_id, key))};
+  };
+  CHECK_THROWS_AS( make(-1, -1, 3), std::invalid_argument );
+  CHECK_THROWS_AS( make(5, -1, -1), std::invalid_argument );
+  CHECK_NOTHROW( make(5, -1, 3) );
+  CHECK_NOTHROW( make(-1, -1, 0) );
+}
+
+TEST_CASE( "campaign key selects the streams" ) {
+  const auto a = run(seeding_options({"Pb", "Pb"}, 3, 11, -1, 0));
+  const auto b = run(seeding_options({"Pb", "Pb"}, 3, 11, -1, 1));
+  CHECK( run(seeding_options({"Pb", "Pb"}, 3, 11, -1, 1)) == b );
+  CHECK( a != b );
+}
+
+#ifdef TRENTO_HDF5
+
+TEST_CASE( "event-id mode matches single-event runs" ) {
+  constexpr std::size_t N = 4, A = 30;
+  constexpr int64_t first = 1000, key = 7;
+
+  // Two files of N random configurations in a ball of radius 3 fm, and one
+  // file per configuration.
+  std::mt19937_64 configuration_engine{2026};
+  std::uniform_real_distribution<float> coordinate{-3.f, 3.f};
+  auto configurations = [&]() {
+    std::vector<float> positions;
+    while (positions.size() < N*A*3) {
+      const auto x = coordinate(configuration_engine);
+      const auto y = coordinate(configuration_engine);
+      const auto z = coordinate(configuration_engine);
+      if (x*x + y*y + z*z < 9.f)
+        positions.insert(positions.end(), {x, y, z});
+    }
+    return positions;
+  };
+
+  temporary_path directory;
+  fs::create_directory(directory.path);
+  auto write = [&directory](const std::string& name, const float* data,
+                            std::size_t n) {
+    const auto path = directory.path / name;
+    auto dataspace = hdf5::make_dataspace(std::array<hsize_t, 3>{n, A, 3});
+    const auto& datatype = hdf5::type<float>();
+    H5::H5File file{path.string(), H5F_ACC_EXCL};
+    auto dataset = file.createDataSet("configurations", datatype, dataspace);
+    dataset.write(data, datatype);
+    return path.string();
+  };
+
+  const auto positions_a = configurations(), positions_b = configurations();
+  const auto batch_a = write("a.h5", positions_a.data(), N);
+  const auto batch_b = write("b.h5", positions_b.data(), N);
+  std::vector<std::string> single_a, single_b;
+  for (std::size_t n = 0; n < N; ++n) {
+    single_a.push_back(write("a" + std::to_string(n) + ".h5",
+                             positions_a.data() + n*A*3, 1));
+    single_b.push_back(write("b" + std::to_string(n) + ".h5",
+                             positions_b.data() + n*A*3, 1));
+  }
+
+  // Warm the cross-section cache, which stores fewer digits than a cold
+  // calibration computes, so every compared run reads the same value.
+  run(seeding_options({single_a[0], single_b[0]}, 1, 1, -1, 0));
+
+  const auto batch = lines_by_event(
+    run(seeding_options({batch_a, batch_b}, N, -1, first, key)));
+  REQUIRE( batch.size() == N );
+
+  std::map<int64_t, std::string> singles;
+  for (std::size_t n = 0; n < N; ++n) {
+    const auto id = first + static_cast<int64_t>(n);
+    const auto single = lines_by_event(
+      run(seeding_options({single_a[n], single_b[n]}, 1, id + 1, -1, key)),
+      id);
+    singles.insert(single.begin(), single.end());
+  }
+  CHECK( batch == singles );
+
+  // Another campaign key gives other events at the same ids.
+  const auto other = lines_by_event(
+    run(seeding_options({batch_a, batch_b}, N, -1, first, key + 1)));
+  for (const auto& event : other) {
+    REQUIRE( batch.count(event.first) == 1 );
+    CHECK( batch.at(event.first) != event.second );
+  }
+}
+
+#endif  // TRENTO_HDF5

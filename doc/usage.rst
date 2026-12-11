@@ -288,6 +288,21 @@ These options control the physical behavior of the model.
 
 ``--random-seed POSITIVE_INT``
    Primarily for testing and debugging.
+   The two random engines get separate streams: one draws the nucleon weights, the other everything else.
+   Each is seeded from its own ``std::seed_seq`` built from a fixed tag, the scheme version, the campaign key, the seed and a stream id (seeding scheme ``seed_seq_v1``, printed by ``--version``).
+   The standard specifies both ``std::seed_seq`` and the Mersenne Twister's seeding exactly, so a seed gives the same events on every conforming compiler and standard library.
+   Earlier versions seeded both engines with the seed itself, so the weight stream repeated the geometry stream; their events differ from this version's.
+
+``--first-event-id INT``
+   Event-id mode, for manual nuclei.
+   Event *n* of the run is the event with global id *G* + *n*, where *G* is this option's value.
+   It reads configuration *n* of each nucleus file and is seeded as ``--random-seed`` *G* + *n* + 1, so it is identical to a one-event run with that seed, the same campaign key, and files holding only that configuration.
+   Give explicit ``--b-min`` and ``--b-max``: the automatic maximum impact parameter depends on the first configurations of each file.
+
+``--campaign-key NON_NEGATIVE_INT``
+   Selects the random streams of explicit seeds; the default is 0.
+   Runs with different keys draw unrelated events at the same ``--random-seed`` or event id, so independent campaigns can reuse event ids.
+   It needs ``--random-seed`` or ``--first-event-id``.
 
 Grid options
 ------------
