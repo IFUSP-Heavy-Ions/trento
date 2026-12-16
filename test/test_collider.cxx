@@ -8,14 +8,18 @@
 #include "util.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <random>
 #include <unordered_set>
 
 #include "../src/hdf5_utils.h"
+#include "../src/nucleon.h"
 #include "../src/nucleus.h"
 #include "../src/random.h"
 
@@ -125,6 +129,83 @@ std::string write_configurations(const fs::path& path, const float* data,
   auto dataset = file.createDataSet("configurations", datatype, dataspace);
   dataset.write(data, datatype);
   return path.string();
+}
+
+// Configurations whose nucleon positions are fixed functions of three
+// uniforms each: the radius R cbrt(u) from the first, the direction from the
+// other two.  Two radii R give two designs of the same draws, as the
+// inverse-CDF sampler of a common-random-number campaign does.
+std::vector<float> radial_design(const std::vector<double>& uniforms,
+                                 double R) {
+  const auto pi = std::acos(-1.);
+  std::vector<float> positions;
+  positions.reserve(uniforms.size());
+  for (std::size_t i = 0; i + 2 < uniforms.size(); i += 3) {
+    const auto r = R*std::cbrt(uniforms[i]);
+    const auto cos_theta = 2.*uniforms[i + 1] - 1.;
+    const auto sin_theta = std::sqrt(1. - cos_theta*cos_theta);
+    const auto phi = 2.*pi*uniforms[i + 2];
+    positions.push_back(static_cast<float>(r*sin_theta*std::cos(phi)));
+    positions.push_back(static_cast<float>(r*sin_theta*std::sin(phi)));
+    positions.push_back(static_cast<float>(r*cos_theta));
+  }
+  return positions;
+}
+
+// One event-id event replayed step by step with the collider's own pieces:
+// after every nucleon pair, the next value of each engine, i.e. where the
+// engines stand in their streams.  Also the pair decisions, the x positions
+// of nucleus A and the number of values each engine produced.
+struct PairTrace {
+  std::vector<random::Engine::result_type> geometry, weights;
+  std::vector<bool> decisions;
+  std::vector<double> x;
+  std::size_t n_geometry = 0, n_weights = 0;
+};
+
+// Mirrors Collider::run_events and Collider::sample_collision for event `id`,
+// configuration `n` of each file.
+PairTrace trace_event(const Options& options, const std::string& file_a,
+                      const std::string& file_b, int64_t id, std::size_t n,
+                      int64_t key) {
+  const auto var_map = make_var_map(Options{options});
+  const NucleonCommon common{var_map};
+  auto nucleus_a = Nucleus::create(file_a);
+  auto nucleus_b = Nucleus::create(file_b);
+  const auto bmin = var_map["b-min"].as<double>();
+  const auto bmax = var_map["b-max"].as<double>();
+
+  random::seed_engines(static_cast<std::uint64_t>(id + 1),
+                       static_cast<std::uint64_t>(key));
+  const auto geometry_start = random::engine;
+  const auto weights_start = random::engine2;
+  common.reset_distributions();
+  nucleus_a->set_config_index(n);
+  nucleus_b->set_config_index(n);
+  const auto ra = nucleus_a->config_radius(n);
+  const auto rb = nucleus_b->config_radius(n);
+  const auto asymmetry = ra/(ra + rb);
+
+  const auto b = std::sqrt(bmin*bmin
+                           + (bmax*bmax - bmin*bmin)*random::canonical<double>());
+  nucleus_a->sample_nucleons(asymmetry*b);
+  nucleus_b->sample_nucleons((asymmetry - 1.)*b);
+
+  PairTrace trace;
+  for (auto&& A : *nucleus_a) {
+    for (auto&& B : *nucleus_b) {
+      trace.decisions.push_back(common.participate(A, B));
+      auto geometry = random::engine;
+      auto weights = random::engine2;
+      trace.geometry.push_back(geometry());
+      trace.weights.push_back(weights());
+    }
+  }
+  for (const auto& nucleon : *nucleus_a)
+    trace.x.push_back(nucleon.x());
+  trace.n_geometry = draws_since(geometry_start, random::engine, 1000000);
+  trace.n_weights = draws_since(weights_start, random::engine2, 1000000);
+  return trace;
 }
 
 #endif  // TRENTO_HDF5
@@ -519,6 +600,143 @@ TEST_CASE( "rejected proposals are kept in the HDF5 output" ) {
   }
   CHECK( rejected > 0 );
   CHECK( rejected < N );
+}
+
+TEST_CASE( "pair variates are the same across radial designs" ) {
+  // Two designs that differ only in the radial map of the same uniforms.  At
+  // a fixed event id, every nucleon pair must draw the same collision variate
+  // at both designs, whatever the pair decisions are: after every pair, both
+  // engines stand at the same point of their streams.
+  constexpr std::size_t N = 3, A = 208;
+  constexpr int64_t first = 500, key = 2;
+  const std::array<double, 2> radii = {{6.6, 6.9}};
+
+  temporary_path directory;
+  fs::create_directory(directory.path);
+  std::mt19937_64 configuration_engine{11};
+  std::uniform_real_distribution<double> uniform{0., 1.};
+  std::vector<double> uniforms_a(N*A*3), uniforms_b(N*A*3);
+  for (auto& u : uniforms_a)
+    u = uniform(configuration_engine);
+  for (auto& u : uniforms_b)
+    u = uniform(configuration_engine);
+
+  std::array<std::pair<std::string, std::string>, 2> files;
+  for (std::size_t d = 0; d < 2; ++d) {
+    const auto a = radial_design(uniforms_a, radii[d]);
+    const auto b = radial_design(uniforms_b, radii[d]);
+    const auto tag = std::to_string(d);
+    files[d] = {
+      write_configurations(directory.path / ("a" + tag + ".h5"), a.data(), N, A),
+      write_configurations(directory.path / ("b" + tag + ".h5"), b.data(), N, A)};
+  }
+  auto options = [&files](std::size_t d, int nevents) {
+    auto result = seeding_options({files[d].first, files[d].second}, nevents,
+                                  -1, first, key);
+    result["b-max"] = 10.;
+    result["grid-max"] = 15.;
+    return result;
+  };
+  // Warm the cross-section cache, so every collider and replica below reads
+  // the same calibrated value.
+  run(options(0, 1));
+
+  for (std::size_t n = 0; n < N; ++n) {
+    const auto id = first + static_cast<int64_t>(n);
+    std::array<PairTrace, 2> traces;
+    for (std::size_t d = 0; d < 2; ++d)
+      traces[d] = trace_event(options(d, 1), files[d].first, files[d].second,
+                              id, n, key);
+    const auto& t0 = traces[0];
+    const auto& t1 = traces[1];
+
+    REQUIRE( t0.geometry.size() == A*A );
+    REQUIRE( t1.geometry.size() == A*A );
+    CHECK( t0.geometry == t1.geometry );
+    CHECK( t0.weights == t1.weights );
+    CHECK( t0.n_geometry == t1.n_geometry );
+    CHECK( t0.n_weights == 2*A );
+    CHECK( t1.n_weights == 2*A );
+
+    // The designs are different events: the positions differ, and so do
+    // some pair decisions.
+    CHECK( t0.x != t1.x );
+    std::size_t participating = 0, changed = 0;
+    for (std::size_t i = 0; i < A*A; ++i) {
+      if (t0.decisions[i]) ++participating;
+      if (t0.decisions[i] != t1.decisions[i]) ++changed;
+    }
+    CHECK( participating > 0 );
+    CHECK( changed > 0 );
+
+    // The collider itself draws as many values as the replica.  Event n is
+    // the last of a run of n + 1 events, so the engines end where it ended.
+    for (std::size_t d = 0; d < 2; ++d) {
+      run(options(d, static_cast<int>(n + 1)));
+      random::Engine geometry, weights;
+      random::seed_stream(geometry, static_cast<std::uint64_t>(id + 1),
+                          key, random::Stream::geometry);
+      random::seed_stream(weights, static_cast<std::uint64_t>(id + 1),
+                          key, random::Stream::weights);
+      CHECK( draws_since(geometry, random::engine, 1000000)
+             == traces[d].n_geometry );
+      CHECK( draws_since(weights, random::engine2, 1000000)
+             == traces[d].n_weights );
+    }
+  }
+}
+
+TEST_CASE( "event impact parameters come from the event's geometry stream" ) {
+  // Event id takes its impact parameter from the first value of its geometry
+  // stream, and its 416 nucleon weights from the start of its weight stream
+  // ("event streams share no values").  With the stream independence tested
+  // in test_random, b and the weights of an event are independent.
+  constexpr std::size_t N = 6, A = 208;
+  constexpr int64_t first = 40, key = 5;
+  constexpr double bmin = 2., bmax = 14.;
+
+  temporary_path directory;
+  fs::create_directory(directory.path);
+  std::mt19937_64 configuration_engine{5};
+  std::uniform_real_distribution<double> uniform{0., 1.};
+  std::vector<double> uniforms(2*N*A*3);
+  for (auto& u : uniforms)
+    u = uniform(configuration_engine);
+  const auto positions = radial_design(uniforms, 6.7);
+  const auto file_a = write_configurations(
+    directory.path / "a.h5", positions.data(), N, A);
+  const auto file_b = write_configurations(
+    directory.path / "b.h5", positions.data() + N*A*3, N, A);
+  const auto output = directory.path / "events.hdf5";
+
+  auto options = seeding_options({file_a, file_b}, N, -1, first, key);
+  options["b-min"] = bmin;
+  options["b-max"] = bmax;
+  options["grid-max"] = 15.;
+  options["output"] = output;
+  run(options);
+
+  // The weight engine ends 416 values into the last event's weight stream.
+  random::Engine weights;
+  random::seed_stream(weights, static_cast<std::uint64_t>(first + N),
+                      key, random::Stream::weights);
+  CHECK( draws_since(weights, random::engine2, 100000) == 2*A );
+
+  H5::H5File file{output.string(), H5F_ACC_RDONLY};
+  REQUIRE( file.getNumObjs() == N );
+  for (std::size_t n = 0; n < N; ++n) {
+    const auto id = first + static_cast<int64_t>(n);
+    double b;
+    file.openDataSet("event_" + std::to_string(id))
+      .openAttribute("b").read(H5::PredType::NATIVE_DOUBLE, &b);
+    random::Engine geometry;
+    random::seed_stream(geometry, static_cast<std::uint64_t>(id + 1),
+                        key, random::Stream::geometry);
+    const auto u = std::generate_canonical
+      <double, std::numeric_limits<double>::digits>(geometry);
+    CHECK( b == Approx(std::sqrt(bmin*bmin + (bmax*bmax - bmin*bmin)*u))
+                  .epsilon(1e-14) );
+  }
 }
 
 #endif  // TRENTO_HDF5
