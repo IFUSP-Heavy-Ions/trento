@@ -7,6 +7,8 @@
 #include "catch.hpp"
 #include "util.h"
 
+#include <array>
+
 #include <boost/filesystem.hpp>
 #include <boost/filesystem/fstream.hpp>
 
@@ -77,14 +79,21 @@ TEST_CASE( "output" ) {
     CHECK( first_line(1).substr(1) == first_line(1000).substr(3) );
 
     // read an output line back into separate objects
+    // This fork prints, without ncoll (zero here): number, b, npart, mult,
+    // the integral of the 3/4 power of the profile (entropy), then the signed
+    // eccentricity parts e2..e9.
     int num, npart;
-    double impact, mult, e2, e3, e4, e5;
+    double impact, mult, entropy;
+    std::array<double, 8> ecc;
     char end;
     {
       capture_stdout capture;
       Output output{make_var_map({{"quiet", false}, {"number-events", 1}})};
       output(0, b, 0, event);
-      capture.stream >> num >> impact >> npart >> mult >> e2 >> e3 >> e4 >> e5 >> std::ws;
+      capture.stream >> num >> impact >> npart >> mult >> entropy;
+      for (auto& value : ecc)
+        capture.stream >> value;
+      capture.stream >> std::ws;
       end = capture.stream.get();
     }
 
@@ -93,10 +102,10 @@ TEST_CASE( "output" ) {
     CHECK( impact == Approx(b) );
     CHECK( npart == event.npart() );
     CHECK( mult == Approx(event.multiplicity()) );
-    CHECK( e2 == Approx(event.eccentricity().at(2)) );
-    CHECK( e3 == Approx(event.eccentricity().at(3)) );
-    CHECK( e4 == Approx(event.eccentricity().at(4)) );
-    CHECK( e5 == Approx(event.eccentricity().at(5)) );
+    CHECK( entropy == Approx(event.entropy()) );
+    REQUIRE( event.eccentricity().size() == ecc.size() );
+    for (std::size_t k = 0; k < ecc.size(); ++k)
+      CHECK( ecc[k] == Approx(event.eccentricity().at(static_cast<int>(k) + 2)) );
 
     // verify the end character is really the end of file
     CHECK( end == std::char_traits<char>::eof() );
@@ -245,7 +254,8 @@ TEST_CASE( "output" ) {
       }
 
 #if H5_VERSION_GE(1, 8, 14)  // causes memory leak on earlier versions
-      CHECK( dataset.getNumAttrs() == 7 );
+      // b, npart, mult and e2..e9; no ncoll, which is written only if nonzero
+      CHECK( dataset.getNumAttrs() == 11 );
 #endif
     }
 

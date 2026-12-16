@@ -7,6 +7,10 @@
 #include "catch.hpp"
 #include "util.h"
 
+#include <array>
+#include <cmath>
+#include <complex>
+
 #include "../src/nucleus.h"
 #include "../src/random.h"
 
@@ -142,6 +146,12 @@ TEST_CASE( "event" ) {
     xcm /= sum;
     ycm /= sum;
 
+    // This fork stores signed real and imaginary parts, not magnitudes:
+    // harmonic n goes to e(2n-2) and e(2n-1) as
+    //   c_n conj(<r^n exp(i n phi)>)/<r^n>,  c_n = -1, -i, +1, +i  (n = 2..5).
+    const std::array<std::complex<double>, 4> phase = {{
+      {-1., 0.}, {0., -1.}, {1., 0.}, {0., 1.}}};
+    CHECK( event.eccentricity().size() == 8 );
     for (auto n = 2; n <= 5; ++n) {
       auto real = 0., imag = 0., weight = 0.;
       for (auto iy = 0; iy < grid_nsteps; ++iy) {
@@ -158,8 +168,15 @@ TEST_CASE( "event" ) {
           weight += w;
         }
       }
-      auto ecc = std::sqrt(real*real + imag*imag) / weight;
-      CHECK( ecc == Approx(event.eccentricity().at(n)).epsilon(1e-6).margin(1e-6) );
+      const auto stored = phase[static_cast<std::size_t>(n - 2)]
+                          * std::conj(std::complex<double>{real, imag})/weight;
+      const auto& re = event.eccentricity().at(2*n - 2);
+      const auto& im = event.eccentricity().at(2*n - 1);
+      CHECK( re == Approx(stored.real()).epsilon(1e-6).margin(1e-6) );
+      CHECK( im == Approx(stored.imag()).epsilon(1e-6).margin(1e-6) );
+      // The magnitude is free of the phase convention.
+      CHECK( std::hypot(re, im)
+             == Approx(std::abs(stored)).epsilon(1e-6).margin(1e-6) );
     }
   }
 
